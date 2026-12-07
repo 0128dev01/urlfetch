@@ -58,6 +58,21 @@ function setJoinNote(text, isError = false) {
   note.className = isError ? "note error" : "note";
 }
 
+function fillContinueInfo(payload) {
+  const info = payload.continue_info || {};
+  const fields = [
+    ["continue-first", info.first_name || ""],
+    ["continue-last", info.last_name || ""],
+    ["continue-email", info.email || ""],
+  ];
+  fields.forEach(([id, value]) => {
+    const input = $(id);
+    if (input && document.activeElement !== input) {
+      input.value = value;
+    }
+  });
+}
+
 function openJoinModal() {
   const modal = $("join-modal");
   modal.hidden = false;
@@ -203,6 +218,10 @@ function stateUrl({ offset = 0, limit = null, tab = state.tab } = {}) {
   const query = String(state.jobQuery || "").trim();
   if (query) {
     params.set("q", query);
+  }
+  const linkQuery = String(state.hostQuery || "").trim();
+  if (linkQuery) {
+    params.set("link_q", linkQuery);
   }
   return `/api/state?${params.toString()}`;
 }
@@ -394,10 +413,12 @@ function renderLinkHosts(hosts, selected) {
   state.hostItems = items;
   select.innerHTML = items.map((item) => `<option value="${escapeHtml(item.host)}">${escapeHtml(item.name)}</option>`).join("");
   select.value = current.host;
-  button.innerHTML = `<span class="link-host-name">${escapeHtml(current.name)}</span>${hostCountsHtml(current.visited, current.count, true)}`;
+  const linkQuery = String(state.hostQuery || "").trim();
+  const label = linkQuery || current.name;
+  button.innerHTML = `<span class="link-host-name">${escapeHtml(label)}</span>${linkQuery ? "" : hostCountsHtml(current.visited, current.count, true)}`;
   const clear = $("link-host-clear");
   if (clear) {
-    clear.hidden = !current.host;
+    clear.hidden = !current.host && !linkQuery;
   }
   const search = $("link-host-search");
   if (search && document.activeElement !== search) {
@@ -426,8 +447,16 @@ function renderJobs(payload) {
         : `${payload.date_from || "start"} to ${payload.date_to || "now"}`;
     hiddenBits.push(`Showing ${jobTotal} links posted ${range}.`);
   }
-  if (payload.link_host) {
+  const linkQuery = String(state.hostQuery || "").trim();
+  if (linkQuery) {
+    hiddenBits.push(`Showing ${jobTotal} links matching ${linkQuery}.`);
+  } else if (payload.link_host) {
     hiddenBits.push(`Showing ${jobTotal} links from ${payload.link_host}.`);
+  }
+  if (payload.source_filter === "builtin") {
+    hiddenBits.push(`Showing ${jobTotal} Built In marks.`);
+  } else if (payload.source_filter === "jobright") {
+    hiddenBits.push(`Showing ${jobTotal} Jobright marks.`);
   }
   if (payload.counts.real_applied || payload.counts.skipped_applied) {
     const real = payload.counts.real_applied || 0;
@@ -438,6 +467,7 @@ function renderJobs(payload) {
       const detail = [];
       if (payload.counts.linkedin_applied) detail.push(`${payload.counts.linkedin_applied} LinkedIn`);
       if (payload.counts.title_skipped) detail.push(`${payload.counts.title_skipped} title`);
+      if (payload.counts.link_matched) detail.push(`${payload.counts.link_matched} link`);
       parts.push(`${skipped} skipped${detail.length ? ` (${detail.join(", ")})` : ""}`);
     }
     hiddenBits.push(`Applied list: ${parts.join(" · ")}.`);
@@ -446,6 +476,7 @@ function renderJobs(payload) {
   $("session").textContent = payload.connected
     ? `Connected${payload.email ? " · " + payload.email : ""}`
     : "Not connected";
+  fillContinueInfo(payload);
   $("session").hidden = !payload.connected;
   $("join-jobright").hidden = Boolean(payload.connected);
   $("join-jobright").textContent = "Join in Jobright";
@@ -454,10 +485,13 @@ function renderJobs(payload) {
     $("bulk-count").value = String(Math.min(20, Math.max(1, payload.bulk_open_count || 10)));
   }
   $("sort").value = payload.sort || "recommended";
-  $("feed-sort").value = payload.feed_sort === "recommended" ? "recommended" : "recent";
-  if (document.activeElement !== $("company-apply-days")) {
-    $("company-apply-days").value = String(payload.company_apply_days ?? 60);
+  const markSelect = $("source-mark");
+  if (markSelect && document.activeElement !== markSelect) {
+    markSelect.value = payload.source_filter === "builtin" || payload.source_filter === "jobright"
+      ? payload.source_filter
+      : "";
   }
+  $("feed-sort").value = payload.feed_sort === "recommended" ? "recommended" : "recent";
   if (!state.editingPageSize && document.activeElement !== $("page-size")) {
     state.pageSize = pageSizeValue(payload.display_count);
     $("page-size").value = pageSizeLabel(state.pageSize);
@@ -487,15 +521,27 @@ function renderJobs(payload) {
     payload.date_from || "",
     payload.date_to || "",
     payload.link_host || "",
+    String(state.hostQuery || "").trim().toLowerCase(),
     payload.sort || "",
+    payload.source_filter || "",
     String(state.jobQuery || "").trim().toLowerCase(),
   ].join("|");
   state.jobs = payload.jobs || [];
   state.jobTotal = jobTotal;
   state.hasMoreJobs = Boolean(payload.has_more_jobs);
   const ranged = payload.date_from || payload.date_to;
-  state.emptyNote = state.jobQuery.trim()
+  const linkSearch = String(state.hostQuery || "").trim();
+  const markName = payload.source_filter === "builtin"
+    ? "Built In"
+    : payload.source_filter === "jobright"
+      ? "Jobright"
+      : "";
+  state.emptyNote = linkSearch
+    ? `No links include ${linkSearch}.`
+    : state.jobQuery.trim()
     ? "No jobs match this title or company search."
+    : markName
+      ? `No ${markName} marks in this list.`
     : payload.link_host
       ? `No jobs from ${payload.link_host}.`
       : ranged
@@ -516,7 +562,7 @@ function appliedKind(job) {
     return job.applied_kind;
   }
   const source = String(job.applied_source || "").toLowerCase();
-  if (source === "linkedin" || source === "title-filter") return "skipped";
+  if (source === "linkedin" || source === "title-filter" || source === "link-match") return "skipped";
   let host = String(job.link_host || "");
   if (!host && job.apply_url) {
     try {
@@ -534,9 +580,30 @@ function appliedLabel(job) {
   if (job.applied_label) return job.applied_label;
   const source = String(job.applied_source || "").toLowerCase();
   if (source === "title-filter") return "Skipped · Title";
+  if (source === "link-match") return "Skipped · Link";
   if (source === "linkedin") return "Skipped · LinkedIn";
   if (appliedKind(job) === "skipped") return "Skipped · LinkedIn";
   return "Applied";
+}
+
+function jobSource(job) {
+  if (job.source_mark === "") return null;
+  if (job.source_mark === "builtin") return { key: "builtin", label: "Built In" };
+  if (job.source_mark === "jobright") return { key: "jobright", label: "Jobright" };
+  const source = String(job.source || "").toLowerCase();
+  const id = String(job.job_id || "");
+  let host = String(job.link_host || "").toLowerCase();
+  if (!host && job.apply_url) {
+    try {
+      host = new URL(job.apply_url).hostname.replace(/^www\./, "").toLowerCase();
+    } catch {
+      host = "";
+    }
+  }
+  if (source === "builtin" || id.startsWith("builtin-") || host === "builtin.com") {
+    return { key: "builtin", label: "Built In" };
+  }
+  return { key: "jobright", label: "Jobright" };
 }
 
 function jobRowHtml(job, index) {
@@ -566,13 +633,17 @@ function jobRowHtml(job, index) {
   const kindBadge = label
     ? `<span class="applied-kind applied-kind-${kind || "applied"}">${escapeHtml(label)}</span>`
     : "";
+  const source = jobSource(job);
+  const sourceBadge = source
+    ? `<span class="source-kind source-${source.key}">${source.label}</span>`
+    : "";
   return `
     <tr class="${rowClass}">
       <td class="num">${index + 1}</td>
       <td class="profile">${job.opened_profile ? `<img class="profile-pic" alt="" title="${escapeHtml(job.opened_profile)}" src="/api/profiles/picture?dir=${encodeURIComponent(job.opened_profile)}" />` : ""}</td>
       <td class="title" title="${escapeHtml(job.title)}">${escapeHtml(job.title)}${kindBadge}</td>
       <td class="company" title="${escapeHtml(job.company)}"><span class="company-cell">${badge}<span class="company-name">${escapeHtml(job.company)}</span></span></td>
-      <td class="link" data-open="${job.job_id}" title="${escapeHtml(job.apply_url)}"><a href="${escapeHtml(job.apply_url)}" data-open="${job.job_id}" title="${escapeHtml(job.apply_url)}">${escapeHtml(shortLink(job.apply_url))}</a></td>
+      <td class="link" data-open="${job.job_id}" title="${escapeHtml(job.apply_url)}">${sourceBadge}<a href="${escapeHtml(job.apply_url)}" data-open="${job.job_id}" title="${escapeHtml(job.apply_url)}">${escapeHtml(shortLink(job.apply_url))}</a></td>
       <td class="match">${job.match != null ? job.match + "%" : ""}</td>
       <td class="location" title="${escapeHtml(job.location)}">${escapeHtml(job.location)}</td>
       <td class="salary" title="${escapeHtml(job.salary)}">${escapeHtml(job.salary)}</td>
@@ -834,6 +905,21 @@ async function loadProfiles() {
   }
 }
 
+async function loadBuiltin() {
+  const button = $("builtin-load");
+  if (button) button.disabled = true;
+  setNote("Loading Built In job links...");
+  try {
+    const result = await api("/api/builtin/refresh", { method: "POST" });
+    setNote(result.message || "Built In links loaded.");
+    await refreshState();
+  } catch (error) {
+    setNote(error.message, true);
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
 async function startCrawler() {
   try {
     if (state.fullCrawlDone) {
@@ -947,6 +1033,18 @@ $("sort").addEventListener("change", async (event) => {
     body: JSON.stringify({ sort: event.target.value }),
   });
   await refreshState();
+});
+
+$("source-mark").addEventListener("change", async (event) => {
+  try {
+    await api("/api/source-filter", {
+      method: "POST",
+      body: JSON.stringify({ source: event.target.value }),
+    });
+    await refreshState();
+  } catch (error) {
+    setNote(error.message, true);
+  }
 });
 
 $("feed-sort").addEventListener("change", async (event) => {
@@ -1128,27 +1226,29 @@ $("link-host-list").addEventListener("click", (event) => {
   const option = event.target.closest("[data-host]");
   if (!option) return;
   closeLinkHostList();
+  state.hostQuery = "";
   applyLinkHost(option.dataset.host || "");
 });
 
 $("link-host-search").addEventListener("input", (event) => {
   state.hostQuery = event.target.value;
   paintLinkHostOptions();
+  clearTimeout(state.linkSearchTimer);
+  state.linkSearchTimer = setTimeout(() => {
+    refreshState().catch((error) => setNote(error.message, true));
+  }, 200);
 });
 $("link-host-search").addEventListener("keydown", (event) => {
   if (event.key === "Enter") {
     event.preventDefault();
-    const first = $("link-host-options").querySelector("[data-host]");
-    if (first) {
-      closeLinkHostList();
-      applyLinkHost(first.dataset.host || "");
-    }
+    closeLinkHostList();
   }
 });
 
 $("link-host").addEventListener("change", (event) => applyLinkHost(event.target.value));
 $("link-host-clear").addEventListener("click", () => {
   closeLinkHostList();
+  state.hostQuery = "";
   applyLinkHost("");
 });
 
@@ -1203,6 +1303,25 @@ $("connect").addEventListener("click", async () => {
   }
 });
 
+$("continue-save").addEventListener("click", async () => {
+  try {
+    setJoinNote("Saving continue info...");
+    await api("/api/continue-info", {
+      method: "POST",
+      body: JSON.stringify({
+        first_name: $("continue-first").value.trim(),
+        last_name: $("continue-last").value.trim(),
+        email: $("continue-email").value.trim(),
+      }),
+    });
+    closeJoinModal();
+    await refreshState();
+    setNote("Continue info saved.");
+  } catch (error) {
+    setJoinNote(error.message, true);
+  }
+});
+
 $("session-btn").addEventListener("click", async () => {
   try {
     setJoinNote("Saving Jobright session...");
@@ -1217,55 +1336,6 @@ $("session-btn").addEventListener("click", async () => {
     await refreshState();
   } catch (error) {
     setJoinNote(error.message, true);
-  }
-});
-
-function companyApplyDays() {
-  const raw = Number($("company-apply-days").value);
-  if (!Number.isFinite(raw)) {
-    return 0;
-  }
-  return Math.max(0, Math.min(365, Math.round(raw)));
-}
-
-async function saveCompanyApplyDays() {
-  const days = companyApplyDays();
-  $("company-apply-days").value = String(days);
-  const result = await api("/api/company-apply-days", {
-    method: "POST",
-    body: JSON.stringify({ days }),
-  });
-  $("company-apply-days").value = String(result.company_apply_days ?? days);
-  await refreshState();
-  const marked = Number(result.marked || 0);
-  const reverted = Number(result.reverted || 0);
-  if (!days) {
-    setNote(
-      reverted
-        ? `Company applied is off. Restored ${reverted} links from the saved Applied list.`
-        : "Company applied is off. The list was not changed."
-    );
-    return;
-  }
-  setNote(
-    `Checked saved Applied jobs from the past ${days} days. `
-      + `Sent ${marked} links to Applied`
-      + (reverted ? `, restored ${reverted}.` : ".")
-  );
-}
-
-$("company-apply-days").addEventListener("change", async () => {
-  try {
-    await saveCompanyApplyDays();
-  } catch (error) {
-    setNote(error.message, true);
-  }
-});
-
-$("company-apply-days").addEventListener("keydown", (event) => {
-  if (event.key === "Enter") {
-    event.preventDefault();
-    event.target.blur();
   }
 });
 
@@ -1331,6 +1401,9 @@ $("bulk-count").addEventListener("blur", () => {
   state.editingBulk = false;
 });
 
+if ($("builtin-load")) {
+  $("builtin-load").addEventListener("click", loadBuiltin);
+}
 $("start").addEventListener("click", startCrawler);
 $("stop").addEventListener("click", stopCrawler);
 

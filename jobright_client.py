@@ -15,7 +15,7 @@ API_BASE = "https://swan-api.jobright.ai"
 SITE_BASE = "https://jobright.ai"
 LINKEDIN_HOSTS = ("linkedin.com", "lnkd.in")
 # Titles containing these keys are auto-sent to Applied like LinkedIn apply links.
-TITLE_SKIP_KEYS = ("lead", "manager", "account", "tech")
+TITLE_SKIP_KEYS = store.TITLE_SKIP_KEYS
 
 HEADERS = {
     "User-Agent": (
@@ -40,10 +40,7 @@ def is_linkedin_url(url: str | None) -> bool:
 
 
 def is_skip_title(title: str | None) -> bool:
-    text = str(title or "").lower()
-    if not text:
-        return False
-    return any(key in text for key in TITLE_SKIP_KEYS)
+    return store.is_skip_title(title)
 
 
 def should_auto_apply(job: dict | None) -> bool:

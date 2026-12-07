@@ -77,6 +77,10 @@ SETTING_KEYS = (
     "last_applied_marked",
     "company_apply_from",
     "company_apply_to",
+    "builtin_first_name",
+    "builtin_last_name",
+    "builtin_email",
+    "source_filter",
 )
 
 

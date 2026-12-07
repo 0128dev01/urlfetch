@@ -6,9 +6,168 @@ import time
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from threading import Event, Lock, Thread
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, parse_qsl, urlparse
 
 import db as sql_db
+
+# Whole words only. Plurals count. "tech" does not match Technology or Fintech.
+TITLE_SKIP_KEYS = ("lead", "leader", "manager", "account", "tech", "director")
+_SKIP_TITLE_RE = re.compile(
+    r"\b(?:leads?|leaders?|managers?|directors?|account|tech)\b",
+    re.IGNORECASE,
+)
+
+
+def is_skip_title(title: str | None) -> bool:
+    return bool(_SKIP_TITLE_RE.search(str(title or "")))
+
+
+def apply_builtin_title_filter() -> tuple[int, int]:
+    """Recheck every saved title.
+
+    A title with a skip word goes to Applied. A title-filter row whose title
+    does not have one of those words goes back to New or Opened. Built In and
+    Jobright are both checked. Nothing is sent to Jobright from this pass.
+    """
+    marked = 0
+    restored = 0
+
+    def mutate(state: dict) -> None:
+        nonlocal marked, restored
+        for job in state["jobs"].values():
+            skip = is_skip_title(job.get("title"))
+            source = str(job.get("applied_source") or "")
+            if skip:
+                if job.get("status") == "applied":
+                    continue
+                job["status"] = "applied"
+                job["applied_at"] = job.get("applied_at") or now()
+                job["applied_source"] = "title-filter"
+                job["jobright_synced"] = True
+                marked += 1
+                continue
+            if source != "title-filter":
+                continue
+            job["status"] = "opened" if job.get("opened_at") else "new"
+            job["applied_at"] = ""
+            job["applied_source"] = ""
+            job["jobright_synced"] = False
+            restored += 1
+
+    update_state(mutate)
+    return marked, restored
+
+
+_TRACKING_PARAMS = frozenset({
+    "source",
+    "gh_src",
+    "ref",
+    "refid",
+    "lever-origin",
+})
+_GENERIC_APPLY_PATHS = frozenset({"", "/", "/careers", "/jobs", "/apply", "/job"})
+
+
+def comparable_apply_key(url: str) -> str:
+    """Identity for one company application. Empty when the URL is not one job."""
+    raw = str(url or "").strip()
+    if not raw.startswith("http"):
+        return ""
+    parsed = urlparse(raw)
+    host = parsed.netloc.lower()
+    if host.startswith("www."):
+        host = host[4:]
+    if not host or host == "builtin.com" or host.endswith(".builtin.com"):
+        return ""
+    path = parsed.path.rstrip("/").lower()
+    if path in _GENERIC_APPLY_PATHS:
+        return ""
+    kept = []
+    for name, value in parse_qsl(parsed.query, keep_blank_values=False):
+        key = name.lower()
+        if key in _TRACKING_PARAMS or key.startswith("utm_") or key.startswith("lever-source"):
+            continue
+        kept.append((key, value))
+    query = "&".join(f"{key}={value}" for key, value in sorted(kept))
+    # ADP career pages repeat one company URL across different jobs.
+    if host == "workforcenow.adp.com" and "jobid=" not in query and "requisition" not in query:
+        return ""
+    return f"{host}{path}" + (f"?{query}" if query else "")
+
+
+def listing_source(job: dict) -> str:
+    source = str(job.get("source") or "").lower()
+    if source == "builtin" or str(job.get("job_id") or "").startswith("builtin-"):
+        return "builtin"
+    return "jobright"
+
+
+def shared_apply_keys(jobs) -> set[str]:
+    """Company apply URLs that were saved from both Built In and Jobright."""
+    seen = {"builtin": set(), "jobright": set()}
+    for job in jobs:
+        key = comparable_apply_key(job.get("apply_url") or "")
+        if key:
+            seen[listing_source(job)].add(key)
+    return seen["builtin"] & seen["jobright"]
+
+
+def source_mark_of(job: dict, shared: set[str]) -> str:
+    """Mark a row only when its link belongs to one source.
+
+    The same company URL from both sites has no mark. A Built In page that
+    stayed on builtin.com is the Easy Apply link and keeps the Built In mark.
+    """
+    key = comparable_apply_key(job.get("apply_url") or "")
+    if key and key in shared:
+        return ""
+    return listing_source(job)
+
+
+def apply_builtin_link_matches() -> int:
+    """Keep one company apply URL across every posted date.
+
+    Built In, Jobright, and both together are compared. A builtin.com page is
+    not one application, so it stays. The earliest saved row keeps the URL.
+    A later New or Opened copy is skipped.
+    """
+    marked = 0
+
+    def mutate(state: dict) -> None:
+        nonlocal marked
+        grouped: dict[str, list[dict]] = {}
+        for job in state["jobs"].values():
+            key = comparable_apply_key(job.get("apply_url") or "")
+            if key:
+                grouped.setdefault(key, []).append(job)
+        for group in grouped.values():
+            group.sort(key=_link_keeper_rank)
+            for job in group[1:]:
+                if str(job.get("applied_source") or "").strip().lower() == "link-match":
+                    continue
+                if str(job.get("status") or "new") not in ("new", "opened"):
+                    continue
+                job["status"] = "applied"
+                job["applied_at"] = job.get("applied_at") or now()
+                job["applied_source"] = "link-match"
+                job["jobright_synced"] = True
+                marked += 1
+
+    update_state(mutate)
+    return marked
+
+
+def _link_keeper_rank(job: dict) -> tuple:
+    status = str(job.get("status") or "new")
+    source = str(job.get("applied_source") or "").strip().lower()
+    if status != "new" and source != "link-match":
+        tier = 0
+    elif status == "new":
+        tier = 1
+    else:
+        tier = 2
+    return (tier, str(job.get("publish_time") or ""), str(job.get("job_id") or ""))
+
 
 ROOT = sql_db.ROOT
 DATA_DIR = sql_db.DATA_DIR
@@ -166,6 +325,10 @@ def _empty_state() -> dict:
         "feed_recent_order": False,
         "feed_sort": "recent",
         "pending_tab_groups": [],
+        "builtin_first_name": "",
+        "builtin_last_name": "",
+        "builtin_email": "",
+        "source_filter": "",
     }
 
 
@@ -550,112 +713,23 @@ def set_feed_first_page(ids: list[str], recent_order: bool) -> dict:
     )
 
 
-def company_apply_days() -> int:
-    try:
-        days = int(load_state().get("company_apply_days") or 0)
-    except (TypeError, ValueError):
-        days = 0
-    return max(0, min(days, 365))
-
-
-def set_company_apply_days(days: int) -> dict:
-    value = max(0, min(int(days), 365))
-    update_state(
-        lambda state: state.update(
-            company_apply_days=value,
-            company_apply_from="",
-            company_apply_to="",
-        )
-    )
-    result = refresh_company_applied()
-    return {
-        "company_apply_days": value,
-        "marked": len(result["marked"]),
-        "reverted": len(result["reverted"]),
-        "marked_jobs": result["marked"],
-    }
-
-
-def _applied_day(job: dict) -> str:
-    parsed = _parse_job_time(str(job.get("applied_at") or ""))
-    if parsed is not None:
-        if parsed.tzinfo is None:
-            return parsed.strftime("%Y-%m-%d")
-        return local_day(parsed)
-    return posted_date_of(job)
-
-
-def _saved_applied_company_keys(days: int) -> list[str]:
-    if days <= 0:
-        return []
-    cutoff = (local_now() - timedelta(days=days - 1)).strftime("%Y-%m-%d")
-    end = local_day()
-    keys: list[str] = []
-    seen: set[str] = set()
-    for job in load_state()["jobs"].values():
-        if job.get("status") != "applied":
-            continue
-        if (job.get("applied_source") or "") == "company-applied":
-            continue
-        day = _applied_day(job)
-        if not day or day < cutoff or day > end:
-            continue
-        key = _fold_company(str(job.get("company") or ""))
-        if key and key not in seen:
-            seen.add(key)
-            keys.append(key)
-    return keys
-
-
-def _matches_saved_company(company: str, keys: list[str], compact_keys: list[str]) -> bool:
-    first = _fold_company(company)
-    if not first:
-        return False
-    packed = first.replace(" ", "")
-    for second, compact in zip(keys, compact_keys):
-        if first == second or first in second or second in first:
-            return True
-        if packed == compact or packed in compact or compact in packed:
-            return True
-    return False
-
-
-def _restore_live_job(job: dict) -> None:
-    job["status"] = "opened" if job.get("opened_at") else "new"
-    job["applied_at"] = ""
-    job["applied_source"] = ""
-    job["jobright_synced"] = False
-
-
-def refresh_company_applied() -> dict[str, list[dict]]:
-    keys = _saved_applied_company_keys(company_apply_days())
-    compact_keys = [key.replace(" ", "") for key in keys]
-    marked: list[dict] = []
-    reverted: list[dict] = []
+def restore_company_name_applied() -> int:
+    """Put jobs back that were applied only because the company name matched."""
+    restored = 0
 
     def mutate(state: dict) -> None:
+        nonlocal restored
         for job in state["jobs"].values():
-            company = str(job.get("company") or "")
-            matched = bool(keys) and _matches_saved_company(company, keys, compact_keys)
-            source = job.get("applied_source") or ""
-            if source == "company-applied":
-                if not matched:
-                    _restore_live_job(job)
-                    reverted.append(dict(job))
+            if str(job.get("applied_source") or "") != "company-applied":
                 continue
-            if job.get("status") == "applied" or not matched:
-                continue
-            job["status"] = "applied"
-            job["applied_at"] = job.get("applied_at") or now()
-            job["applied_source"] = "company-applied"
-            marked.append(dict(job))
+            job["status"] = "opened" if job.get("opened_at") else "new"
+            job["applied_at"] = ""
+            job["applied_source"] = ""
+            job["jobright_synced"] = False
+            restored += 1
 
     update_state(mutate)
-    return {"marked": marked, "reverted": reverted}
-
-
-def auto_apply_same_company() -> list[dict]:
-    return refresh_company_applied()["marked"]
+    return restored
 
 
 def companies_match(left: str, right: str) -> bool:
@@ -1208,6 +1282,32 @@ def set_job_status(job_id: str, status: str, extra: dict | None = None) -> dict:
     return update_state(mutate)
 
 
+def sync_apply_link_hosts() -> int:
+    """Point each Built In row at the host of its apply URL.
+
+    Easy Apply stays on builtin.com. A company apply URL, such as jobs.lever.co,
+    is filed under that host in the Posted link filter.
+    """
+    changed = 0
+
+    def mutate(state: dict) -> None:
+        nonlocal changed
+        for job in state["jobs"].values():
+            if str(job.get("source") or "") != "builtin":
+                continue
+            host = _host_of(str(job.get("apply_url") or ""))
+            if not host:
+                continue
+            current = _normalize_host(str(job.get("link_host") or ""))
+            if host == current:
+                continue
+            job["link_host"] = host
+            changed += 1
+
+    update_state(mutate)
+    return changed
+
+
 def link_host_of(job: dict) -> str:
     cached = str(job.get("link_host") or "").strip().lower()
     if cached:
@@ -1243,7 +1343,7 @@ def _job_tab(job: dict) -> str:
     return status if status in ("opened", "applied") else "new"
 
 
-SKIPPED_APPLIED_SOURCES = frozenset({"linkedin", "title-filter"})
+SKIPPED_APPLIED_SOURCES = frozenset({"linkedin", "title-filter", "link-match"})
 
 
 def is_skipped_applied(job: dict) -> bool:
@@ -1277,6 +1377,8 @@ def applied_label_of(job: dict) -> str:
             host = host[4:]
     if source == "title-filter":
         return "Skipped · Title"
+    if source == "link-match":
+        return "Skipped · Link"
     if source == "linkedin" or "linkedin." in host or host == "lnkd.in":
         return "Skipped · LinkedIn"
     return "Applied"
@@ -1325,7 +1427,9 @@ def build_state_view(
     date_from: str = "",
     date_to: str = "",
     link_host: str = "",
+    link_query: str = "",
     query: str = "",
+    source_mark: str = "",
     offset: int = 0,
     limit: int | None = None,
     include_jobs: bool = True,
@@ -1334,7 +1438,12 @@ def build_state_view(
     tab_key = tab if tab in ("opened", "applied") else "new"
     sort_key = sort or state.get("sort") or "recommended"
     host_filter = _normalize_host(link_host)
+    link_search = (link_query or "").strip().lower()
     search = (query or "").strip().lower()
+    mark_filter = str(source_mark or "").strip().lower()
+    if mark_filter not in ("builtin", "jobright"):
+        mark_filter = ""
+    shared_keys = shared_apply_keys(state["jobs"].values())
     start = max(0, int(offset or 0))
     # None = all jobs, 0 = all jobs (display All), >0 = page size
     page_size = None if limit is None else max(0, int(limit))
@@ -1349,6 +1458,7 @@ def build_state_view(
     date_max = ""
     linkedin_applied = 0
     title_skipped = 0
+    link_matched = 0
     skipped_applied = 0
     real_applied = 0
     total = 0
@@ -1378,19 +1488,27 @@ def build_state_view(
                     source = str(job.get("applied_source") or "").strip().lower()
                     if source == "title-filter":
                         title_skipped += 1
+                    elif source == "link-match":
+                        link_matched += 1
                     else:
                         linkedin_applied += 1
                 else:
                     real_applied += 1
 
-        matches_host = (not host_filter) or host == host_filter
-        if in_range and matches_host:
+        if link_search:
+            url = str(job.get("apply_url") or "").lower()
+            matches_host = link_search in host or link_search in url
+        else:
+            matches_host = (not host_filter) or host == host_filter
+        mark = source_mark_of(job, shared_keys)
+        matches_mark = (not mark_filter) or mark == mark_filter
+        if in_range and matches_host and matches_mark:
             shown[status] += 1
 
-        if status == tab_key and in_range and host:
+        if status == tab_key and in_range and matches_mark and host:
             host_counts[host] += 1
 
-        if status != tab_key or not in_range or not matches_host:
+        if status != tab_key or not in_range or not matches_host or not matches_mark:
             continue
         if search:
             title = str(job.get("title") or "").lower()
@@ -1422,8 +1540,10 @@ def build_state_view(
                 key = company_group_key(item)
                 if key in page_keys:
                     group_buckets.setdefault(key, []).append(item)
+        shared_keys = shared_apply_keys(state["jobs"].values())
         for job in page:
             _finish_job_fields(job)
+            job["source_mark"] = source_mark_of(job, shared_keys)
             if tab_key == "applied":
                 job["applied_kind"] = applied_kind_of(job)
                 job["applied_label"] = applied_label_of(job)
@@ -1442,6 +1562,7 @@ def build_state_view(
             "hidden_linkedin": state.get("hidden_linkedin", 0),
             "linkedin_applied": linkedin_applied,
             "title_skipped": title_skipped,
+            "link_matched": link_matched,
             "skipped_applied": skipped_applied,
             "real_applied": real_applied,
         },
@@ -1480,6 +1601,7 @@ def jobs_by_tab(
     date_from: str = "",
     date_to: str = "",
     link_host: str = "",
+    source_mark: str = "",
 ) -> list[dict]:
     return build_state_view(
         tab=tab,
@@ -1487,6 +1609,7 @@ def jobs_by_tab(
         date_from=date_from,
         date_to=date_to,
         link_host=link_host,
+        source_mark=source_mark,
         include_jobs=True,
     )["jobs"]
 

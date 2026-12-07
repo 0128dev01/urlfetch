@@ -11,6 +11,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+import builtin_client
 import chrome_profiles
 import crawler
 import db as sql_db
@@ -84,6 +85,24 @@ Thread(target=_jobright_apply_loop, name="job-link-apply", daemon=True).start()
 @app.on_event("startup")
 def on_startup() -> None:
     email = (sql_db.read_active_email() or "").strip().lower()
+    store.set_request_email(email)
+    try:
+        restored = store.restore_company_name_applied()
+        if restored:
+            print(f"company name rule: restored {restored} jobs")
+        marked, restored_titles = store.apply_builtin_title_filter()
+        if restored_titles:
+            print(f"title filter: restored {restored_titles} jobs")
+        if marked:
+            print(f"title filter: marked {marked} jobs Applied")
+        moved = store.sync_apply_link_hosts()
+        if moved:
+            print(f"link host: moved {moved} Built In rows to their apply host")
+        matched = store.apply_builtin_link_matches()
+        if matched:
+            print(f"link match: skipped {matched} duplicate links")
+    except Exception as exc:
+        print(f"builtin title filter failed: {exc}")
     Thread(
         target=crawler.sync_on_start, args=(email,), name="job-link-sync", daemon=True
     ).start()
@@ -96,6 +115,12 @@ class LoginBody(BaseModel):
 
 class SessionBody(BaseModel):
     session_id: str = Field(min_length=8)
+
+
+class ContinueInfoBody(BaseModel):
+    first_name: str
+    last_name: str
+    email: str
 
 
 class ProfileBody(BaseModel):
@@ -117,6 +142,10 @@ class RefreshBody(BaseModel):
 
 class SortBody(BaseModel):
     sort: str = "recommended"
+
+
+class SourceFilterBody(BaseModel):
+    source: str = ""
 
 
 class FeedSortBody(BaseModel):
@@ -165,10 +194,6 @@ class BulkOpenBody(BaseModel):
 
 class DisplayCountBody(BaseModel):
     count: int = 20
-
-
-class CompanyApplyBody(BaseModel):
-    days: int = 60
 
 
 class FilterBody(BaseModel):
@@ -224,6 +249,7 @@ def state(
     offset: int = 0,
     limit: int | None = None,
     q: str = "",
+    link_q: str = "",
 ) -> dict:
     current = store.ensure_posted_dates()
     current = store.ensure_next_update_at()
@@ -241,13 +267,20 @@ def state(
         date_from=current.get("date_from") or "",
         date_to=current.get("date_to") or "",
         link_host=current.get("link_host") or "",
+        link_query=link_q,
         query=q,
+        source_mark=str(current.get("source_filter") or ""),
         offset=max(0, int(offset or 0)),
         limit=page_limit,
     )
     return {
         "connected": bool(current.get("session_id")),
         "email": current.get("email") or "",
+        "continue_info": {
+            "first_name": current.get("builtin_first_name") or "",
+            "last_name": current.get("builtin_last_name") or "",
+            "email": current.get("builtin_email") or "",
+        },
         "selected_profile": current.get("selected_profile") or "",
         "selected_profiles": store.selected_profiles(current),
         "next_position": current.get("next_position") or 0,
@@ -262,9 +295,9 @@ def state(
         "timezone": store.local_now().tzname() or "",
         "posted_days": view["posted_days"],
         "link_host": current.get("link_host") or "",
+        "source_filter": current.get("source_filter") or "",
         "bulk_open_count": int(current.get("bulk_open_count") or 10),
         "display_count": display_count,
-        "company_apply_days": store.company_apply_days(),
         "feed_sort": store.feed_sort(),
         "feed_recent_order": bool(current.get("feed_recent_order")),
         "history": store.history(),
@@ -385,6 +418,38 @@ def crawler_update() -> dict:
     return {"ok": True, "running": True}
 
 
+@app.post("/api/builtin/refresh")
+def builtin_refresh() -> dict:
+    try:
+        count, added, skipped, direct, matched = builtin_client.save_jobs()
+    except builtin_client.BuiltinError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    store.update_state(
+        lambda state: state.update(link_host="builtin.com", date_from="", date_to="")
+    )
+    message = f"Loaded {count} Built In links. {added} new."
+    if skipped:
+        message += f" {skipped} title-filtered links sent to Applied."
+    if matched:
+        message += f" {matched} duplicate links sent to Applied."
+    if direct:
+        message += f" {direct} direct apply links."
+    elif all(
+        str(store.load_state().get(key) or "").strip()
+        for key in ("builtin_first_name", "builtin_last_name", "builtin_email")
+    ):
+        message += " Built In did not return company apply links for these jobs."
+    return {
+        "ok": True,
+        "count": count,
+        "added": added,
+        "link_host": "builtin.com",
+        "skipped": skipped,
+        "direct": direct,
+        "message": message,
+    }
+
+
 @app.post("/api/jobs/applied/sync")
 def sync_applied() -> dict:
     current = store.load_state()
@@ -415,27 +480,19 @@ def set_update_wait(body: UpdateWaitBody) -> dict:
     }
 
 
-@app.post("/api/company-apply-days")
-def set_company_apply_days(body: CompanyApplyBody) -> dict:
-    result = store.set_company_apply_days(body.days)
-    for job in result.get("marked_jobs") or []:
-        job_id = job.get("job_id") or ""
-        if job_id and not job.get("jobright_synced"):
-            _queue_jobright_apply(job_id)
-    return {
-        "company_apply_days": int(result.get("company_apply_days") or 0),
-        "marked": int(result.get("marked") or 0),
-        "reverted": int(result.get("reverted") or 0),
-        "counts": store.counts(),
-    }
-
-
 @app.post("/api/sort")
 def set_sort(body: SortBody) -> dict:
     allowed = {"recommended", "match", "newest", "company", "title"}
     sort = body.sort if body.sort in allowed else "recommended"
     store.update_state(lambda current: current.update(sort=sort))
     return {"sort": sort}
+
+
+@app.post("/api/source-filter")
+def set_source_filter(body: SourceFilterBody) -> dict:
+    source = body.source if body.source in ("builtin", "jobright") else ""
+    store.update_state(lambda current: current.update(source_filter=source))
+    return {"source_filter": source}
 
 
 @app.post("/api/feed-sort")
@@ -521,6 +578,27 @@ def jobright_logout() -> dict:
         )
     )
     return {"ok": True}
+
+
+@app.post("/api/continue-info")
+def save_continue_info(body: ContinueInfoBody) -> dict:
+    first_name = body.first_name.strip()
+    last_name = body.last_name.strip()
+    email = body.email.strip()
+    if first_name or last_name or email:
+        if not first_name or not last_name or not email:
+            raise HTTPException(400, "Enter a first name, last name, and email.")
+        local, separator, domain = email.partition("@")
+        if not separator or not local or local.startswith(".") or local.endswith(".") or "." not in domain:
+            raise HTTPException(400, "That email address is not valid.")
+    store.update_state(
+        lambda current: current.update(
+            builtin_first_name=first_name,
+            builtin_last_name=last_name,
+            builtin_email=email,
+        )
+    )
+    return {"ok": True, "continue_info": {"first_name": first_name, "last_name": last_name, "email": email}}
 
 
 @app.post("/api/jobright/session")
@@ -652,6 +730,7 @@ def bulk_open(body: BulkOpenBody) -> dict:
             current.get("date_from") or "",
             current.get("date_to") or "",
             current.get("link_host") or "",
+            current.get("source_filter") or "",
         )
         if job.get("status") != "applied" and job.get("apply_url")
     ]
