@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Job Link</title>
-    <link rel="stylesheet" href="/static/styles.css?v=company46" />
+    <link rel="stylesheet" href="/static/styles.css?v=markfilter1" />
     <script>
       (function () {
         const theme = localStorage.getItem("joblink-theme") === "night" ? "night" : "day";
@@ -38,13 +38,6 @@
       <div class="workspace-main">
         <section class="controls">
           <div class="setup-bar">
-            <label>
-              Company applied
-              <span class="days-field">
-                <input id="company-apply-days" type="text" inputmode="numeric" maxlength="3" value="60" />
-                <span>days</span>
-              </span>
-            </label>
             <label>
               Sort
               <select id="sort">
@@ -143,6 +136,14 @@
                   <button data-tab="applied" type="button">Applied <span id="count-applied" class="tab-count">0</span></button>
                 </nav>
                 <input id="job-search" class="job-search" type="search" placeholder="Search title or company" autocomplete="off" spellcheck="false" />
+                <label class="mark-label">
+                  Mark
+                  <select id="source-mark" aria-label="Mark">
+                    <option value="">All marks</option>
+                    <option value="builtin">Built In</option>
+                    <option value="jobright">Jobright</option>
+                  </select>
+                </label>
                 <label class="page-size-label" aria-label="Page size">
                   <span class="page-size-field">
                     <button type="button" class="page-size-preset" data-page-size="10">10</button>
@@ -194,10 +195,23 @@
             <input id="session-id" type="text" />
           </label>
           <button id="session-btn" class="ghost" type="button">Save session</button>
+          <p class="continue-label">Continue info</p>
+          <label>
+            First name
+            <input id="continue-first" type="text" autocomplete="given-name" />
+          </label>
+          <label>
+            Last name
+            <input id="continue-last" type="text" autocomplete="family-name" />
+          </label>
+          <label>
+            Email
+            <input id="continue-email" type="email" autocomplete="email" />
+          </label>
+          <button id="continue-save" class="ghost" type="button">Save</button>
         </div>
         <p id="join-note" class="note"></p>
       </div>
     </div>
-    <script src="/static/app.js?v=company46"></script>
-  </body>
+    <script src="/static/app.js?v=markfilter1"></script>
 </html>
